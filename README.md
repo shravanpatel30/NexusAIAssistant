@@ -262,7 +262,7 @@ These work in any mode and don't go through the LLM:
 Click **Think** next to the Send button (or say/type `think on`) and Nexus reasons step by step before answering. It's much better at logic puzzles, multi-step math word problems, probability and "why" questions — but slower: expect roughly 10–45 seconds per reply instead of a few seconds. The status line says "Nexus is reasoning…" while it works.
 
 - **Sticky:** it stays on until you click the button again (or say `think off`). It resets to off when Nexus restarts.
-- **Only for chat and PDF questions** (and image questions, if the image model supports thinking — `qwen3-vl:8b-instruct` doesn't). Reminders, app launching, web search, system info, calculus, LaTeX conversion and the command router always run without thinking, so they stay fast.
+- **Only for chat and PDF questions** (and image questions, if the image model supports thinking — `qwen3-vl:8b-instruct` doesn't). Reminders, app launching, web search, system info, calculus, LaTeX conversion and the command router always run without thinking, so they stay fast. (While it's on, messages go through the router instead of tool calling, so commands don't reason first — see *How a message flows*.)
 - **Greyed out?** The model picked in the **Model** dropdown doesn't support thinking. `qwen3:8b` does.
 - **See how it got there:** each answer has a collapsed **Show reasoning** section above it. Click to expand. The reasoning is saved with the chat history but never fed back to the model.
 
@@ -529,6 +529,7 @@ AIAssistant/
 ├── system_info.py          # Local system statistics (CPU, RAM, disk, etc.)
 ├── symbolic_math.py        # Symbolic calculus with SymPy
 ├── models.py               # Which models to use (settings.json) and what each one can do
+├── benchmark_tools.py      # Compares tool calling with the router on your PC (speed and accuracy)
 ├── discover_apps.py        # Scans system for installed apps
 ├── setup_web_assets.py     # Re-downloads KaTeX, marked and fonts into web/vendor/ (rarely needed)
 ├── web/
@@ -560,9 +561,20 @@ Every message — typed in the window, typed in the terminal, or spoken — goes
 2. **Attached images** go straight to the vision model (see *Working with images*)
 3. **Pure arithmetic** goes to the local calculator
 4. **Calculus commands** (`integrate ...`, `diff ...`) go to SymPy
-5. **Everything else** goes to the LLM router, which picks an intent (open app, reminder, PDF, web search, chat...) and the matching handler does the work
+5. **"open/close <app>"** for an installed app runs instantly, without the model
+6. **Everything else** goes to the model in **one call that has tools**: it either answers (the answer streams into the window) or calls one or more tools (open app, open website, web search, reminders, PDF, LaTeX, system info), which do the work and reply with a short message. A request with several actions ("open Spotify and remind me to stretch in 30 minutes") gets several tool calls. Tool calls are kept in the conversation, so "now close it" knows what "it" is.
 
-To add a feature, write a handler function and add one line to `INTENT_HANDLERS` (plus a rule in the router prompt).
+The older **router** (one call to pick an intent, then a second call to answer questions) is still used when thinking mode is on, when a PDF is attached, when the main model can't use tools, or when `settings.json` has `"tool_calling": false`. The log says which path each message took:
+
+```
+[TOOLS] qwen3:8b chose open_url(url='twitch.com', browser='chrome') in 650ms (read 2400 tokens 0.4s, wrote 25 tokens 0.2s)
+[TOOLS] qwen3:8b answered directly: first words after 300ms, done in 4.1s (...)
+[ROUTER] using the router: thinking mode is on
+```
+
+To compare the two on your PC, run `python benchmark_tools.py`: it sends about 30 typical messages to both and prints how often each picked the right action and how long it took. Nothing is opened or changed while it runs.
+
+To add a feature, write a handler function, add one line to `INTENT_HANDLERS`, add a `_tool(...)` entry to `TOOLS` (its description tells the model when to use it), and a rule in the router prompt.
 
 ---
 
@@ -718,15 +730,15 @@ Images take about 1,000 tokens of the model's context window. Raise `OLLAMA_CONT
 
 ### Commands take a few seconds
 
-Every command that isn't instant (arithmetic, calculus, and "open/close <app>" for installed apps are) is first sorted by the AI router. The log shows where its time went, for example:
+Every command that isn't instant (arithmetic, calculus, and "open/close <app>" for installed apps are) goes to the model, which picks a tool (or, in router mode, an intent). The log shows where its time went, for example:
 
 ```
-[ROUTER] qwen3:8b routed in 4200ms (load 3.1s, read 1850 tokens 0.9s, wrote 9 tokens 0.1s)
+[TOOLS] qwen3:8b chose open_url(url='twitch.com', browser='chrome') in 4200ms (load 3.1s, read 1850 tokens 0.9s, wrote 25 tokens 0.2s)
 ```
 
 - **`load` of several seconds:** the model wasn't in the GPU yet, so Ollama loaded it. Nexus never loads it ahead of time, so the GPU stays free for other things until you ask something. How long Ollama keeps it loaded after a request is Ollama's own setting: the `OLLAMA_KEEP_ALIVE` environment variable (default 5 minutes; for example `30m`).
 - **The first request after starting the PC can take a minute or more**, because the model is read from disk into the GPU while Windows is still busy starting up. The status line says "Loading qwen3:8b into the GPU" while that happens, and Nexus waits for it (up to 5 minutes) instead of giving up. Requests after that are quick. If it's always slow, check that Ollama's models are on an SSD (they're in `C:\Users\<you>\.ollama\models` unless `OLLAMA_MODELS` says otherwise).
-- **`read` of about a second:** the router's instructions plus your list of installed apps. Fewer apps in `apps.json` means a shorter prompt.
+- **`read` of about a second:** the instructions and tool list plus your list of installed apps (and, with tool calling, the recent conversation). Ollama reuses this work when the start of the prompt is the same as last time, so it's usually much less after the first message. Fewer apps in `apps.json` means a shorter prompt.
 - **`wrote`:** usually a fraction of a second.
 
 ### LLM responses are very slow

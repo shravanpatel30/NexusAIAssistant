@@ -3,7 +3,9 @@
 How a message flows:
     front end (text REPL / voice / chat window)
       -> utility commands (exit, reset, voice on/off, clear fired)
-      -> dispatch(): calculator -> calculus -> LLM router -> intent handler
+      -> dispatch(): images -> calculator -> calculus -> instant "open <app>"
+         -> one model call with tools: it answers (streamed) or picks tools
+            (the older LLM router is used in thinking mode / with a PDF attached)
       -> a Reply that each front end displays its own way
 
 Run:
@@ -353,28 +355,29 @@ def _wait_time(model, normal, on_status=None):
     return normal + LOAD_TIMEOUT, True
 
 
-def classify_intent(user_text, on_status=None):
+def router_payload(user_text):
+    """The router's request for one message (also used by benchmark_tools.py)."""
     system = ROUTER_SYSTEM_PROMPT.replace(
         "%APP_LIST%", "\n".join(f"- {n}" for n in APP_NAMES)
     )
+    return {
+        "model": models.main_model(),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_text},
+        ],
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.1},
+        "think": False,
+    }
+
+
+def classify_intent(user_text, on_status=None):
     timeout, loading = _wait_time(models.main_model(), 60, on_status)
     t_start = time.perf_counter()
     try:
-        r = requests.post(
-            OLLAMA_URL,
-            json={
-                "model": models.main_model(),
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user_text},
-                ],
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0.1},
-                "think": False,
-            },
-            timeout=timeout,
-        )
+        r = requests.post(OLLAMA_URL, json=router_payload(user_text), timeout=timeout)
         elapsed = time.perf_counter() - t_start
         if loading and on_status:
             on_status("")                  # loaded: back to "Nexus is thinking"
@@ -404,9 +407,37 @@ SUMMARY_TRIGGERS = (
 
 
 def _remember(role, content):
-    chat_history.append({"role": role, "content": content})
+    _remember_message({"role": role, "content": content})
+
+
+def _remember_message(message):
+    """Add a message to the history, keeping about the last MAX_HISTORY_TURNS
+    turns. A tool-calling turn adds more than two messages (the tool call and
+    its results), and the history always starts at a user message."""
+    chat_history.append(message)
     if len(chat_history) > MAX_HISTORY_TURNS * 2:
         del chat_history[: len(chat_history) - MAX_HISTORY_TURNS * 2]
+        while chat_history and chat_history[0]["role"] != "user":
+            del chat_history[0]
+
+
+def _plain_history():
+    """The history for calls made without tools (chat in router mode, images):
+    tool calls become plain notes, e.g. "(Done: Opening spotify.)"."""
+    plain = []
+    for m in chat_history:
+        if m["role"] == "tool":
+            note = f"(Done: {m['content']})"
+            if plain and plain[-1]["role"] == "assistant" and plain[-1]["content"].startswith("(Done:"):
+                plain[-1] = {"role": "assistant", "content": plain[-1]["content"] + "\n" + note}
+            else:
+                plain.append({"role": "assistant", "content": note})
+        elif m.get("tool_calls"):
+            if m.get("content"):
+                plain.append({"role": "assistant", "content": m["content"]})
+        else:
+            plain.append(m)
+    return plain
 
 
 IMAGE_RULES = """
@@ -426,14 +457,14 @@ def _build_chat_messages(message, images=None):
     works from the transcription."""
     if images:
         _remember("user", f"{message} [image attached]")
-        messages = [{"role": "system", "content": ASSISTANT_IDENTITY + IMAGE_RULES}, *chat_history]
+        messages = [{"role": "system", "content": ASSISTANT_IDENTITY + IMAGE_RULES}, *_plain_history()]
         messages[-1] = dict(messages[-1], images=images)
         return messages
 
     _remember("user", message)
 
     if not pdf_handler.is_attached():
-        return [{"role": "system", "content": ASSISTANT_IDENTITY}, *chat_history]
+        return [{"role": "system", "content": ASSISTANT_IDENTITY}, *_plain_history()]
 
     info = pdf_handler.get_info()
     if any(t in message.lower() for t in SUMMARY_TRIGGERS):
@@ -986,7 +1017,338 @@ def quick_app_command(user_text):
     print(f"[ROUTER] instant: {'close' if closing else 'open'} {app}", flush=True)
     reply = Reply(msg)
     reply.intent = "close_app" if closing else "open_app"
+    # kept like a tool call, so a follow-up ("now close it") knows what "it" is
+    _remember_tool_turn(user_text, "", [(reply.intent, {"app": app}, reply)])
     return reply
+
+
+# ============================================================================
+# Tool calling: ONE model call that either answers or uses tools
+# ============================================================================
+# The model gets the conversation plus a list of tools (the same features the
+# router knows). It either writes an answer, which streams straight to you, or
+# calls one or more tools, which run the same handlers as the router's
+# intents. Actions reply with their own short message, so there's no second
+# model call.
+#
+# The older router (classify, then act or chat) is still used when:
+#   - thinking mode is on (commands shouldn't reason first; answers do, as before)
+#   - a PDF is attached (questions get the document excerpts)
+#   - the main model can't use tools, or "tool_calling" is false in settings.json
+TOOL_RULES = """
+
+You can act on the user's PC with the tools you have. Use a tool only when the user
+asks for that action; answer questions, explanations, maths and conversation directly
+in text, without tools. If a message asks for several actions, call several tools.
+Never claim you did something unless you called the tool for it.
+
+Installed apps: %APP_LIST%"""
+
+
+def _tool(name, description, properties=None, required=()):
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties or {}, "required": list(required)},
+    }}
+
+
+_BROWSER = {"type": "string", "description": (
+    "Only if the user names a browser app (\"in chrome\", \"using edge\"): its lowercase name "
+    "from the installed apps. Leave it out otherwise; the default browser is used. "
+    "\"google\", \"google maps\" and \"youtube\" are websites, not browsers.")}
+_WHEN = {"type": "string", "description": (
+    "The time phrase copied from the user's words, e.g. \"in 30 secs\", \"tomorrow at 5pm\", "
+    "\"every monday at 9am\". Write clock times with a colon: \"9:20 pm\", not \"9.20 pm\".")}
+
+TOOLS = [
+    _tool("open_app", "Launch an installed app.",
+          {"app": {"type": "string", "description": "The app's name exactly as in the installed apps list."}},
+          ["app"]),
+    _tool("close_app", "Quit a running app.",
+          {"app": {"type": "string", "description": "The app's name exactly as in the installed apps list."}},
+          ["app"]),
+    _tool("open_url", "Open a website address, e.g. \"go to twitch.com\". This starts the browser "
+                      "too: \"open chrome and go to X\" is ONE open_url call with browser \"chrome\".",
+          {"url": {"type": "string", "description": "The address, e.g. \"twitch.com\"."}, "browser": _BROWSER},
+          ["url"]),
+    _tool("web_search", "Search a site for something, e.g. \"google X\", \"show me X on maps\", "
+                        "\"find X on youtube\". Only when the user wants a search or page opened.",
+          {"service": {"type": "string", "enum": list(SEARCH_SERVICES), "description": (
+              "maps: places, addresses, directions, anything \"on maps\" or \"google maps\"; "
+              "youtube: videos; images: pictures; wikipedia, amazon, github, stackoverflow: when "
+              "the user names that site; google: everything else.")},
+           "query": {"type": "string", "description": "Just the subject, without the command words."},
+           "browser": _BROWSER},
+          ["service", "query"]),
+    _tool("add_reminder", "Set a one-off reminder. \"remind me to call mom tomorrow at 5pm\" -> "
+                          "text \"call mom\", when \"tomorrow at 5pm\".",
+          {"text": {"type": "string", "description": "What to remind about, without the time."}, "when": _WHEN},
+          ["text", "when"]),
+    _tool("add_recurring", "Save a repeating event: a birthday or anniversary (yearly), or something "
+                           "every day, week or month.",
+          {"text": {"type": "string", "description": "The event, without the time."}, "when": _WHEN,
+           "kind": {"type": "string", "enum": ["yearly", "monthly", "weekly", "daily"]}},
+          ["text", "when", "kind"]),
+    _tool("list_reminders", "Show the upcoming reminders and events."),
+    _tool("cancel_reminder", "Cancel reminders by number, or all of them.",
+          {"ids": {"type": "array", "items": {"type": "integer"}, "description": "Reminder numbers."},
+           "all": {"type": "boolean", "description": "True to cancel every reminder."}}),
+    _tool("attach_pdf", "Load a PDF to answer questions about it. Only when the message contains "
+                        "a file path ending in .pdf.",
+          {"path": {"type": "string", "description": "The path exactly as the user wrote it."}},
+          ["path"]),
+    _tool("detach_pdf", "Unload the attached PDF (\"detach\", \"forget the pdf\")."),
+    _tool("to_latex", "Convert text or an equation to LaTeX code (\"convert to latex: ...\").",
+          {"text": {"type": "string", "description": "The text or equation to convert."},
+           "mode": {"type": "string", "enum": ["display", "inline"],
+                    "description": "\"inline\" only if the user says inline."}},
+          ["text"]),
+    _tool("system_info", "Answer a question about this PC's current state: CPU, RAM, disk, GPU, "
+                         "battery, uptime or IP address."),
+]
+
+
+def tool_payload(user_text, history=None, stream=True):
+    """The tool-calling request for one message (also used by benchmark_tools.py)."""
+    system = ASSISTANT_IDENTITY + TOOL_RULES.replace("%APP_LIST%", ", ".join(APP_NAMES))
+    history = chat_history if history is None else history
+    return {
+        "model": models.main_model(),
+        "messages": [{"role": "system", "content": system}, *history,
+                     {"role": "user", "content": user_text}],
+        "tools": TOOLS,
+        "stream": stream,
+        "think": False,
+    }
+
+
+def router_needed():
+    """Why this message goes through the older router instead, or None."""
+    main = models.main_model()
+    if not models.get_setting("tool_calling"):
+        return "tool calling is off in settings.json"
+    if THINKING and models.can_think(main):
+        return "thinking mode is on"
+    if pdf_handler.is_attached():
+        return "a PDF is attached"
+    if not models.can_use_tools(main) or main in _NO_TOOLS:
+        return f"{main} can't use tools"
+    return None
+
+
+_NO_TOOLS = set()     # models Ollama refused tools for, so they aren't asked again
+
+
+_TOOL_TAG = "<tool_call>"
+
+
+def _might_be_tool_text(text):
+    """True while the written reply could still be a tool call the model wrote
+    as text instead of a real call (qwen3 does this now and then) — that part
+    isn't shown until it's clear."""
+    t = text.lstrip()
+    return (not t or t.startswith("{") or t.startswith(_TOOL_TAG)
+            or _TOOL_TAG.startswith(t))
+
+
+def tool_calls_in_text(text):
+    """Tool calls written out as text: <tool_call>{"name": ..., "arguments": ...}</tool_call>
+    or the bare JSON. [] if the text is an ordinary answer."""
+    t = text.strip()
+    if not _might_be_tool_text(t) or not t:
+        return []
+    bodies = re.findall(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", t, flags=re.S) or [t]
+    calls = []
+    for body in bodies:
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            return []
+        if not isinstance(obj, dict) or "name" not in obj:
+            return []
+        calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments") or {}}})
+    return calls
+
+
+def _call_parts(call):
+    """(name, arguments dict) of one tool call."""
+    fn = call.get("function", {})
+    args = fn.get("arguments") or {}
+    if isinstance(args, str):          # some models send the arguments as a JSON string
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    return fn.get("name", ""), (args if isinstance(args, dict) else {})
+
+
+def _describe_call(name, args):
+    inside = ", ".join(f"{k}={v!r}" for k, v in args.items())
+    return f"{name}({inside})"
+
+
+_BROWSER_WORDS = ("chrome", "firefox", "edge", "brave", "opera", "vivaldi")
+
+
+def _tidy_calls(calls):
+    """[(name, args)] with one common slip fixed: "open chrome and go to X"
+    sometimes comes back as open_app(chrome) + open_url(X). The website call
+    starts the browser itself, so the separate open_app is dropped (and its
+    browser used for the website, if that call didn't name one)."""
+    parts = [_call_parts(c) for c in calls]
+    web = [a for n, a in parts if n in ("open_url", "web_search")]
+    if not web:
+        return parts
+    tidy = []
+    for name, args in parts:
+        app = (args.get("app") or "").lower()
+        if name == "open_app" and any(w in app for w in _BROWSER_WORDS):
+            named = {_clean_browser(a.get("browser")) for a in web}
+            if app in named or named == {None}:
+                for a in web:
+                    if not _clean_browser(a.get("browser")):
+                        a["browser"] = app
+                continue
+        tidy.append((name, args))
+    return tidy
+
+
+def run_tool_calls(calls, user_text):
+    """Run the tool calls the model chose. Returns [(name, args, Reply)]."""
+    results, seen = [], set()
+    for name, args in _tidy_calls(calls):
+        key = (name, json.dumps(args, sort_keys=True))
+        if key in seen:                # the same call twice: do it once
+            continue
+        seen.add(key)
+        handler = INTENT_HANDLERS.get(name)
+        if handler is None:
+            reply = Reply(f"(The model asked for a tool that doesn't exist: {name}.)",
+                          speak="Sorry, I couldn't do that.")
+        else:
+            if name == "cancel_reminder" and (args.get("all") is True or args.get("ids") == "all"):
+                args = dict(args, ids="all")
+            try:
+                reply = handler(args, user_text)
+            except Exception as e:
+                traceback.print_exc()
+                reply = Reply(f"{name} failed: {e}", speak="Sorry, that didn't work.")
+        results.append((name, args, reply))
+    return results
+
+
+def _combine(results, preface=""):
+    """One Reply for everything the tools did (plus any text the model wrote first)."""
+    replies = [r for _, _, r in results]
+    if len(replies) == 1 and not preface:
+        reply = replies[0]
+    else:
+        parts = [preface.strip()] if preface.strip() else []
+        parts += [r.text for r in replies if r.text]
+        kind = "assistant" if preface.strip() or any(r.kind == "assistant" for r in replies) else "system"
+        reply = Reply("\n\n".join(parts), kind=kind,
+                      speak=" ".join(r.spoken for r in replies if r.spoken))
+    names = [n for n, _, _ in results]
+    reply.intent = next((n for n in names if n in ("attach_pdf", "detach_pdf")), names[-1])
+    return reply
+
+
+def _remember_tool_turn(user_text, content, results):
+    """Record a tool turn the way the model expects to see it next time."""
+    _remember("user", user_text)
+    _remember_message({"role": "assistant", "content": content,
+                       "tool_calls": [{"type": "function", "function": {"name": n, "arguments": a}}
+                                      for n, a, _ in results]})
+    for name, _args, reply in results:
+        _remember_message({"role": "tool", "tool_name": name, "content": reply.text})
+
+
+class _ToolPathFailed(Exception):
+    """The tool-calling request failed before anything was shown: use the router."""
+
+
+def ask_with_tools(user_text, stream=False, on_delta=None, on_status=None):
+    """Ask the main model once, with tools. Returns a Reply: the streamed answer,
+    or what the tools did. Raises _ToolPathFailed if nothing could be shown
+    (e.g. Ollama rejected the request), so the router can take over."""
+    model = models.main_model()
+    timeout, loading = _wait_time(model, 120, on_status)
+    t_start = time.perf_counter()
+    content, calls, final = "", [], {}
+    shown = {"len": 0, "any": False, "first": None}
+
+    def show(text):
+        """Put the answer so far on screen (window and/or terminal)."""
+        if shown["first"] is None:
+            shown["first"] = time.perf_counter() - t_start
+        shown["any"] = True
+        if stream and len(text) > shown["len"]:
+            print(text[shown["len"]:], end="", flush=True)
+        shown["len"] = len(text)
+        if on_delta:
+            on_delta("answer", text)
+
+    try:
+        with requests.post(OLLAMA_URL, json=tool_payload(user_text), stream=True, timeout=timeout) as r:
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                if loading and on_status:
+                    on_status("")              # loaded: back to "Nexus is thinking"
+                    loading = False
+                if "error" in chunk:
+                    raise RuntimeError(f"{model}: {chunk['error']}")
+                msg = chunk.get("message", {})
+                if msg.get("tool_calls"):
+                    calls.extend(msg["tool_calls"])
+                piece = msg.get("content", "")
+                if piece:
+                    content += piece
+                    if not calls and not _might_be_tool_text(content):
+                        show(content)
+                if chunk.get("done"):
+                    final = chunk
+                    break
+    except Exception as e:
+        if shown["any"]:
+            raise                              # part of the answer is on screen already
+        if "does not support tools" in str(e):
+            _NO_TOOLS.add(model)
+        raise _ToolPathFailed(str(e)) from e
+    elapsed = time.perf_counter() - t_start
+
+    if not calls and not shown["any"]:
+        calls = tool_calls_in_text(content)    # a tool call written as text
+        if calls:
+            content = ""
+
+    if calls:
+        if stream and shown["any"]:
+            print()
+        print(f"[TOOLS] {model} chose "
+              f"{', '.join(_describe_call(*_call_parts(c)) for c in calls)} in {elapsed * 1000:.0f}ms "
+              f"({_timing_breakdown(final)})", flush=True)
+        results = run_tool_calls(calls, user_text)
+        _remember_tool_turn(user_text, content if shown["any"] else "", results)
+        reply = _combine(results, preface=content if shown["any"] else "")
+        if stream and shown["any"]:            # the text part is in the terminal already
+            print("\n\n".join(r.text for _, _, r in results if r.text))
+            reply.streamed = True
+        return reply
+
+    if not content.strip():
+        raise _ToolPathFailed("the model returned nothing")
+    if shown["len"] < len(content):            # held back while it looked like a tool call
+        show(content)
+    if stream:
+        print()
+    print(f"[TOOLS] {model} answered directly: first words after {(shown['first'] or elapsed) * 1000:.0f}ms, "
+          f"done in {elapsed:.1f}s ({_timing_breakdown(final)})", flush=True)
+    answer = _strip_leading_junk(content)
+    _remember("user", user_text)
+    _remember("assistant", answer)
+    return Reply(answer, kind="assistant", streamed=stream, intent="chat")
 
 
 def dispatch(user_text, stream=False, images=None, on_status=None, on_delta=None):
@@ -1023,7 +1385,17 @@ def dispatch(user_text, stream=False, images=None, on_status=None, on_delta=None
     if reply is not None:
         return reply
 
-    # 4. Everything else goes through the router
+    # 4. One model call that answers or uses tools...
+    why_router = router_needed()
+    if why_router is None:
+        try:
+            return ask_with_tools(user_text, stream=stream, on_delta=on_delta, on_status=on_status)
+        except _ToolPathFailed as e:
+            print(f"(tool calling failed: {e}; using the router)", flush=True)
+    else:
+        print(f"[ROUTER] using the router: {why_router}", flush=True)
+
+    # 5. ...or the router: classify the message, then act or chat
     parsed = classify_intent(user_text, on_status)
     intent = parsed.get("intent", "chat")
     handler = INTENT_HANDLERS.get(intent)
