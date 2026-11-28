@@ -95,6 +95,8 @@ def run_router(text):
     except (KeyError, ValueError):
         parsed = {"intent": "chat"}
     intent = parsed.pop("intent", "chat")
+    if "browser" in parsed:                        # what Nexus would actually use
+        parsed["browser"] = A.browser_asked(parsed["browser"], text)
     if intent not in A.VALID_INTENTS:
         intent = "chat"
     if intent == "chat":
@@ -130,6 +132,9 @@ def run_tools(text):
     if not calls:
         return {"chat"}, "", took, {}
     parts = A._tidy_calls(calls)                   # what Nexus would actually run
+    for _, a in parts:
+        if "browser" in a:
+            a["browser"] = A.browser_asked(a["browser"], text)
     merged = {k: v for _, a in parts for k, v in a.items()}
     return {n for n, _ in parts}, "; ".join(A._describe_call(n, a) for n, a in parts), took, merged
 

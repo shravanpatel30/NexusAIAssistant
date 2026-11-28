@@ -228,6 +228,24 @@ def _clean_browser(raw):
     return str(raw).strip().lower()
 
 
+_BROWSER_WORDS = ("chrome", "firefox", "edge", "brave", "opera", "vivaldi")
+
+
+def browser_asked(raw, user_text):
+    """The browser to open a website in, or None for your default browser.
+    The model sometimes fills one in that you never mentioned ("chrome" for a
+    google search, or even "google"), so it's only used if your message
+    names that browser."""
+    browser = _clean_browser(raw)
+    if not browser:
+        return None
+    words = re.findall(r"[a-z]+", (user_text or "").lower())
+    if any(w in browser and w in words for w in _BROWSER_WORDS):
+        return browser
+    print(f"(ignoring browser {browser!r}: the message doesn't name it)", flush=True)
+    return None
+
+
 # ============================================================================
 # Router: the LLM classifies each message into an intent
 # ============================================================================
@@ -910,8 +928,8 @@ def _on_open_app(p, _text):
     return Reply(msg)
 
 
-def _on_open_url(p, _text):
-    ok, msg = open_url(_clean_browser(p.get("browser")), p.get("url", ""))
+def _on_open_url(p, text):
+    ok, msg = open_url(browser_asked(p.get("browser"), text), p.get("url", ""))
     return Reply(msg, speak="Opening it now." if ok else msg)
 
 
@@ -960,8 +978,8 @@ def _on_system_info(_p, text):
     return Reply(answer_system_question(text), kind="assistant")
 
 
-def _on_web_search(p, _text):
-    ok, msg = web_search(p.get("service"), p.get("query", ""), _clean_browser(p.get("browser")))
+def _on_web_search(p, text):
+    ok, msg = web_search(p.get("service"), p.get("query", ""), browser_asked(p.get("browser"), text))
     return Reply(msg, speak=msg if ok else "Couldn't search for that.")
 
 
@@ -1053,9 +1071,8 @@ def _tool(name, description, properties=None, required=()):
 
 
 _BROWSER = {"type": "string", "description": (
-    "Only if the user names a browser app (\"in chrome\", \"using edge\"): its lowercase name "
-    "from the installed apps. Leave it out otherwise; the default browser is used. "
-    "\"google\", \"google maps\" and \"youtube\" are websites, not browsers.")}
+    "Only if the user names a browser (\"in chrome\", \"using edge\"): its lowercase name "
+    "from the installed apps. Leave it out otherwise; the default browser is used.")}
 _WHEN = {"type": "string", "description": (
     "The time phrase copied from the user's words, e.g. \"in 30 secs\", \"tomorrow at 5pm\", "
     "\"every monday at 9am\". Write clock times with a colon: \"9:20 pm\", not \"9.20 pm\".")}
@@ -1185,9 +1202,6 @@ def _call_parts(call):
 def _describe_call(name, args):
     inside = ", ".join(f"{k}={v!r}" for k, v in args.items())
     return f"{name}({inside})"
-
-
-_BROWSER_WORDS = ("chrome", "firefox", "edge", "brave", "opera", "vivaldi")
 
 
 def _tidy_calls(calls):
