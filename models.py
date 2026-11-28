@@ -113,6 +113,17 @@ def can_think(model):
     return "thinking" in capabilities(model)
 
 
+def is_loaded(model):
+    """True if Ollama already has this model in memory, so the next request
+    won't wait for it to load. True when unsure (Ollama didn't answer)."""
+    try:
+        loaded = requests.get(f"{OLLAMA}/api/ps", timeout=2).json().get("models", [])
+    except Exception:
+        return True
+    return any(same_model(m.get("name", ""), model) or same_model(m.get("model", ""), model)
+               for m in loaded)
+
+
 def same_model(a, b):
     """'qwen3:8b' and 'qwen3:8b:latest'-style differences don't count."""
     strip = lambda n: n[:-7] if n.endswith(":latest") else n

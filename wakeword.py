@@ -79,7 +79,34 @@ def model_description():
     return WAKE_PHRASE if WAKE_MODEL.exists() else f"Hey Jarvis (placeholder until wakeword/{WAKE_MODEL.name} exists)"
 
 
+def _import_openwakeword():
+    """Import openWakeWord, skipping its verifier-training module unless you use
+    a voice verifier. That module pulls in scipy and scikit-learn, which is
+    almost all of openWakeWord's import time (seconds on a cold start), and
+    listening doesn't need it. If something does call train_custom_verifier
+    (wakeword_tools.py verifier), the real module is loaded at that moment."""
+    import sys
+    import types
+    name = "openwakeword.custom_verifier_model"
+    if "openwakeword" not in sys.modules and name not in sys.modules and not VERIFIER_MODEL.exists():
+        stub = types.ModuleType(name)
+
+        def train_custom_verifier(*args, **kwargs):
+            import importlib
+            import openwakeword
+            del sys.modules[name]
+            real = importlib.import_module(name)
+            openwakeword.train_custom_verifier = real.train_custom_verifier
+            return real.train_custom_verifier(*args, **kwargs)
+
+        stub.train_custom_verifier = train_custom_verifier
+        sys.modules[name] = stub
+    import openwakeword
+    return openwakeword
+
+
 def _load_model():
+    _import_openwakeword()
     from openwakeword.model import Model   # imported here so the assistant runs without it
 
     if WAKE_MODEL.exists():
@@ -157,6 +184,7 @@ class WakeScorer:
     audio; the voice check hears the boosted copy."""
 
     def __init__(self):
+        _import_openwakeword()
         from openwakeword.vad import VAD
         self.model, self.name = _load_model()
         self.vad = VAD()
@@ -248,10 +276,17 @@ class WakeWordListener:
         if self._running:
             return True
         try:
+            t0 = time.monotonic()
             import sounddevice  # noqa: F401
+            t_sd = time.monotonic()
+            _import_openwakeword()
+            t1 = time.monotonic()
             self._scorer = WakeScorer()
             from openwakeword.vad import VAD
             self._end_vad = VAD()                   # for detecting the end of your command
+            print(f"[STARTUP] wake word: libraries imported in {t1 - t0:.1f}s "
+                  f"(sounddevice {t_sd - t0:.1f}s, openWakeWord {t1 - t_sd:.1f}s), "
+                  f"models loaded in {time.monotonic() - t1:.1f}s", flush=True)
         except Exception as e:
             self.error = str(e)
             print(f"[WAKE] couldn't start: {e}", flush=True)

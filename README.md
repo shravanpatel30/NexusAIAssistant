@@ -725,6 +725,7 @@ Every command that isn't instant (arithmetic, calculus, and "open/close <app>" f
 ```
 
 - **`load` of several seconds:** the model wasn't in the GPU yet, so Ollama loaded it. Nexus never loads it ahead of time, so the GPU stays free for other things until you ask something. How long Ollama keeps it loaded after a request is Ollama's own setting: the `OLLAMA_KEEP_ALIVE` environment variable (default 5 minutes; for example `30m`).
+- **The first request after starting the PC can take a minute or more**, because the model is read from disk into the GPU while Windows is still busy starting up. The status line says "Loading qwen3:8b into the GPU" while that happens, and Nexus waits for it (up to 5 minutes) instead of giving up. Requests after that are quick. If it's always slow, check that Ollama's models are on an SSD (they're in `C:\Users\<you>\.ollama\models` unless `OLLAMA_MODELS` says otherwise).
 - **`read` of about a second:** the router's instructions plus your list of installed apps. Fewer apps in `apps.json` means a shorter prompt.
 - **`wrote`:** usually a fraction of a second.
 

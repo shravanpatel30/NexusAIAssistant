@@ -335,10 +335,29 @@ def _timing_breakdown(data):
     return ", ".join(parts)
 
 
-def classify_intent(user_text):
+# Loading a model into the GPU can take a minute or more right after the PC
+# starts (it's read from disk). Requests that have to wait for a load get this
+# long, instead of timing out and being sent again.
+LOAD_TIMEOUT = 300
+
+
+def _wait_time(model, normal, on_status=None):
+    """(timeout, loading) for a request to `model`: `normal` seconds, or
+    LOAD_TIMEOUT more if the model isn't loaded yet (and say so on the status
+    line; on_status("") afterwards puts the normal text back)."""
+    if models.is_loaded(model):
+        return normal, False
+    print(f"[MODEL] {model} isn't loaded yet — Ollama is loading it", flush=True)
+    if on_status:
+        on_status(f"Loading {model} into the GPU")
+    return normal + LOAD_TIMEOUT, True
+
+
+def classify_intent(user_text, on_status=None):
     system = ROUTER_SYSTEM_PROMPT.replace(
         "%APP_LIST%", "\n".join(f"- {n}" for n in APP_NAMES)
     )
+    timeout, loading = _wait_time(models.main_model(), 60, on_status)
     t_start = time.perf_counter()
     try:
         r = requests.post(
@@ -354,9 +373,11 @@ def classify_intent(user_text):
                 "options": {"temperature": 0.1},
                 "think": False,
             },
-            timeout=60,
+            timeout=timeout,
         )
         elapsed = time.perf_counter() - t_start
+        if loading and on_status:
+            on_status("")                  # loaded: back to "Nexus is thinking"
         data = r.json()
         content = data["message"]["content"]
         print(f"[ROUTER] {models.main_model()} routed in {elapsed*1000:.0f}ms "
@@ -438,7 +459,7 @@ def _strip_leading_junk(reply):
     return re.sub(r'^[\s\'",+\-•·\u0080-￿]{1,10}(?=[A-Z])', '', reply).strip()
 
 
-def chat(message, stream=False, images=None, on_delta=None):
+def chat(message, stream=False, images=None, on_delta=None, on_status=None):
     """Ask the model a chat, PDF or image question.
 
     This is the ONLY call that follows the thinking-mode toggle; the router,
@@ -462,7 +483,7 @@ def chat(message, stream=False, images=None, on_delta=None):
     if not models.same_model(model, models.main_model()):
         payload["keep_alive"] = 0   # 8 GB VRAM can't hold both models
     # Reasoning can run for a minute or more before the answer starts
-    timeout = 600 if thinking else 120
+    timeout, loading = _wait_time(model, 600 if thinking else 120, on_status)
 
     if live:
         answer, reasoning = "", ""
@@ -471,6 +492,9 @@ def chat(message, stream=False, images=None, on_delta=None):
                 if not line:
                     continue
                 chunk = json.loads(line)
+                if loading and on_status:
+                    on_status("")          # loaded: back to "Nexus is thinking"
+                    loading = False
                 if "error" in chunk:
                     raise RuntimeError(f"{model}: {chunk['error']}")
                 msg = chunk.get("message", {})
@@ -559,7 +583,7 @@ def answer_about_images(question, image_paths, stream=False, on_status=None, on_
         on_status(f"{APP_NAME} is looking ({model})")
     question = question.strip() or DEFAULT_IMAGE_QUESTION
     answer, reasoning = chat(question, stream=stream, images=[_b64(p) for p in image_paths],
-                             on_delta=on_delta)
+                             on_delta=on_delta, on_status=on_status)
     return Reply(answer, kind="assistant", streamed=stream, reasoning=reasoning)
 
 
@@ -1000,14 +1024,14 @@ def dispatch(user_text, stream=False, images=None, on_status=None, on_delta=None
         return reply
 
     # 4. Everything else goes through the router
-    parsed = classify_intent(user_text)
+    parsed = classify_intent(user_text, on_status)
     intent = parsed.get("intent", "chat")
     handler = INTENT_HANDLERS.get(intent)
     if handler:
         reply = handler(parsed, user_text)
     else:
         # Always send the user's own words — never the router's paraphrase
-        answer, reasoning = chat(user_text, stream=stream, on_delta=on_delta)
+        answer, reasoning = chat(user_text, stream=stream, on_delta=on_delta, on_status=on_status)
         reply = Reply(answer, kind="assistant", streamed=stream, reasoning=reasoning)
     reply.intent = intent
     return reply
