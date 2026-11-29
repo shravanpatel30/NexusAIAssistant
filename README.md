@@ -120,9 +120,20 @@ This scans your system for installed apps so Nexus can launch them by name:
 python discover_apps.py
 ```
 
-Output goes to `apps.json` (one entry per app). Re-run this script anytime you install or uninstall software.
+Output goes to `apps.json` (one entry per app). Re-run this script anytime you install or uninstall software. Nexus notices the new `apps.json` by itself (the log says `[APPS] app list changed`), so there's no need to restart it.
 
-If specific apps don't appear or need special launch options (like RustDesk's working directory), edit `manual_apps.json` — entries here override anything in `apps.json`.
+If specific apps don't appear or need special launch options (like RustDesk's working directory), edit `manual_apps.json` — entries here override anything in `apps.json`, and `discover_apps.py` never touches this file.
+
+**Your own names for apps.** In `manual_apps.json`, an entry can also just be another name for an app that's already in the list. Use it for the name you actually say, or for a word speech recognition keeps mishearing:
+
+```json
+{
+  "dell peripheral manager": "dell peripheral core",
+  "clod": "claude"
+}
+```
+
+Both names then work ("open Dell Peripheral Manager" and "open Dell Peripheral Core"). Several apps at once work too: "open Spotify and File Explorer" opens both instantly when every name matches an installed app, and otherwise the model opens them all with one tool call.
 
 ### 6. Chat window libraries (already included)
 

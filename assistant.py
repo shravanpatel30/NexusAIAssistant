@@ -143,18 +143,61 @@ def acquire_lock():
 # Apps and websites
 # ============================================================================
 def load_apps():
+    """apps.json (made by discover_apps.py) plus manual_apps.json, whose entries
+    win and which discover_apps.py never touches. In manual_apps.json an entry
+    can also just be another name for an app:
+        "dell peripheral manager": "dell peripheral core"
+    """
     apps = {}
     if APPS_FILE.exists():
         with open(APPS_FILE, encoding="utf-8") as f:
             apps = json.load(f)
+    manual = {}
     if MANUAL_APPS_FILE.exists():
-        with open(MANUAL_APPS_FILE, encoding="utf-8") as f:
-            apps.update(json.load(f))
+        try:
+            with open(MANUAL_APPS_FILE, encoding="utf-8") as f:
+                manual = json.load(f)
+        except ValueError as e:                 # a typo there shouldn't lose every app
+            print(f"[APPS] manual_apps.json isn't valid JSON, so it's skipped: {e}", flush=True)
+    for name, info in manual.items():
+        if isinstance(info, dict):
+            apps[name.lower()] = info
+    for name, target in manual.items():         # names for other apps
+        if isinstance(target, str):
+            if target.lower() in apps:
+                apps[name.lower()] = apps[target.lower()]
+            else:
+                print(f"(manual_apps.json: '{name}' is a name for '{target}', "
+                      f"which isn't in the app list)", flush=True)
     return apps
 
 
-APPS = load_apps()
-APP_NAMES = sorted(APPS.keys())
+APPS = {}
+APP_NAMES = []
+_apps_stamp = None
+
+
+def refresh_apps():
+    """Load the app lists, and load them again whenever apps.json or
+    manual_apps.json changes (e.g. after discover_apps.py), without a restart."""
+    global _apps_stamp
+    stamp = tuple(f.stat().st_mtime if f.exists() else None for f in (APPS_FILE, MANUAL_APPS_FILE))
+    if stamp == _apps_stamp:
+        return
+    try:
+        new = load_apps()
+    except Exception as e:                      # e.g. caught halfway through being written
+        print(f"(couldn't read the app list: {e})", flush=True)
+        return
+    if _apps_stamp is not None:
+        print(f"[APPS] app list changed: {len(new)} apps", flush=True)
+    _apps_stamp = stamp
+    APPS.clear()
+    APPS.update(new)
+    APP_NAMES[:] = sorted(APPS)
+
+
+refresh_apps()
 
 
 def _launch_exe(path, args=None):
@@ -180,7 +223,7 @@ def open_app(name, url_arg=None):
     """Launch an app from apps.json. Returns (ok, message)."""
     info = APPS.get(name)
     if not info:
-        return False, f"I don't know an app called '{name}'."
+        return False, unknown_app(name)
     try:
         args = list(info.get("args", []))
         if url_arg:
@@ -211,12 +254,23 @@ def open_url(browser, url):
     return True, f"Opening {url} in default browser."
 
 
+def unknown_app(name):
+    """ "I don't know an app called ..." plus the closest installed name, if any."""
+    import difflib
+    near = difflib.get_close_matches(name, APP_NAMES, n=1, cutoff=0.6)
+    return f"I don't know an app called '{name}'." + (f" Did you mean {near[0]}?" if near else "")
+
+
 def close_app(name):
     """Close an app by killing its exe. Returns (ok, message)."""
     info = APPS.get(name)
-    if not info or info["type"] != "exe":
+    if not info:
+        return False, unknown_app(name)
+    if info["type"] != "exe":
         return False, f"Can't auto-close '{name}'."
     exe = os.path.basename(info["path"])
+    if exe.lower() == "explorer.exe":           # it's also the taskbar and desktop
+        return False, f"I won't close {name}: that would also close the taskbar and desktop."
     subprocess.run(["taskkill", "/F", "/IM", exe], capture_output=True)
     return True, f"Closed {name}."
 
@@ -922,10 +976,26 @@ class Reply:
         return self.speak if self.speak is not None else self.text
 
 
+def app_list(p):
+    """App names from a tool call ("apps": [...]) or the router ("app": "...")."""
+    names = p.get("apps")
+    if isinstance(names, str):
+        names = [names]
+    if not names:
+        names = [p.get("app")] if p.get("app") else []
+    return [str(n).strip().lower() for n in names if str(n).strip()]
+
+
+def _installed_name(name):
+    """The app list's name for an app ("File Explorer" -> "file explorer")."""
+    return name if name in APPS else (_match_app(name) or name)
+
+
 def _on_open_app(p, _text):
-    app = (p.get("app") or "").lower()
-    ok, msg = open_app(app)
-    return Reply(msg)
+    names = app_list(p)
+    if not names:
+        return Reply("Which app should I open?")
+    return Reply(" ".join(open_app(_installed_name(n))[1] for n in names))
 
 
 def _on_open_url(p, text):
@@ -934,8 +1004,10 @@ def _on_open_url(p, text):
 
 
 def _on_close_app(p, _text):
-    ok, msg = close_app((p.get("app") or "").lower())
-    return Reply(msg)
+    names = app_list(p)
+    if not names:
+        return Reply("Which app should I close?")
+    return Reply(" ".join(close_app(_installed_name(n))[1] for n in names))
 
 
 def _on_add_reminder(p, _text):
@@ -1020,23 +1092,32 @@ def _match_app(spoken):
 
 
 def quick_app_command(user_text):
-    """Open/close an app without the router (instant) when the message is just
-    "open <app>" and <app> clearly matches an installed app. Anything else —
-    a URL, a PDF, an unknown name, a longer request — returns None and goes
-    through the router as usual."""
+    """Open/close apps without the model (instant) when the message is just
+    "open <app>" or "open <app> and <app>" and every name clearly matches an
+    installed app. Anything else — a URL, a PDF, an unknown or misheard name,
+    a longer request — returns None and goes to the model as usual."""
     m = _APP_COMMAND_RE.match(user_text)
     if not m:
         return None
-    app = _match_app(m.group(2))
-    if app is None:
-        return None
+    whole = _match_app(m.group(2))
+    if whole:
+        apps = [whole]
+    else:                                      # "spotify and file explorer", "a, b & c"
+        parts = [re.sub(r"^(?:the|my)\s+", "", x.strip(), flags=re.I)
+                 for x in re.split(r"\s*(?:,|&|\band\b)\s*", m.group(2), flags=re.I)]
+        parts = [x for x in parts if x]
+        if len(parts) < 2:
+            return None
+        apps = [_match_app(x) for x in parts]
+        if None in apps:
+            return None
     closing = m.group(1).lower() in ("close", "quit", "exit", "kill")
-    ok, msg = close_app(app) if closing else open_app(app)
-    print(f"[ROUTER] instant: {'close' if closing else 'open'} {app}", flush=True)
-    reply = Reply(msg)
+    msgs = [(close_app(a) if closing else open_app(a))[1] for a in apps]
+    print(f"[ROUTER] instant: {'close' if closing else 'open'} {', '.join(apps)}", flush=True)
+    reply = Reply(" ".join(msgs))
     reply.intent = "close_app" if closing else "open_app"
     # kept like a tool call, so a follow-up ("now close it") knows what "it" is
-    _remember_tool_turn(user_text, "", [(reply.intent, {"app": app}, reply)])
+    _remember_tool_turn(user_text, "", [(reply.intent, {"apps": apps}, reply)])
     return reply
 
 
@@ -1073,17 +1154,18 @@ def _tool(name, description, properties=None, required=()):
 _BROWSER = {"type": "string", "description": (
     "Only if the user names a browser (\"in chrome\", \"using edge\"): its lowercase name "
     "from the installed apps. Leave it out otherwise; the default browser is used.")}
+_APPS = {"type": "array", "items": {"type": "string"}, "description": (
+    "The apps' names exactly as in the installed apps list. Speech can mishear a name "
+    "(\"clod\", \"cloud\" for claude): use the installed app it most likely means.")}
 _WHEN = {"type": "string", "description": (
     "The time phrase copied from the user's words, e.g. \"in 30 secs\", \"tomorrow at 5pm\", "
     "\"every monday at 9am\". Write clock times with a colon: \"9:20 pm\", not \"9.20 pm\".")}
 
 TOOLS = [
-    _tool("open_app", "Launch an installed app.",
-          {"app": {"type": "string", "description": "The app's name exactly as in the installed apps list."}},
-          ["app"]),
-    _tool("close_app", "Quit a running app.",
-          {"app": {"type": "string", "description": "The app's name exactly as in the installed apps list."}},
-          ["app"]),
+    _tool("open_app", "Launch one or more installed apps. \"open X and Y\" is ONE call with both apps.",
+          {"apps": _APPS}, ["apps"]),
+    _tool("close_app", "Quit one or more running apps. \"close X and Y\" is ONE call with both apps.",
+          {"apps": _APPS}, ["apps"]),
     _tool("open_url", "Open a website address, e.g. \"go to twitch.com\". This starts the browser "
                       "too: \"open chrome and go to X\" is ONE open_url call with browser \"chrome\".",
           {"url": {"type": "string", "description": "The address, e.g. \"twitch.com\"."}, "browser": _BROWSER},
@@ -1213,16 +1295,21 @@ def _tidy_calls(calls):
     web = [a for n, a in parts if n in ("open_url", "web_search")]
     if not web:
         return parts
+    named = {_clean_browser(a.get("browser")) for a in web}
     tidy = []
     for name, args in parts:
-        app = (args.get("app") or "").lower()
-        if name == "open_app" and any(w in app for w in _BROWSER_WORDS):
-            named = {_clean_browser(a.get("browser")) for a in web}
-            if app in named or named == {None}:
-                for a in web:
-                    if not _clean_browser(a.get("browser")):
-                        a["browser"] = app
+        if name == "open_app":
+            keep = []
+            for app in app_list(args):
+                if any(w in app for w in _BROWSER_WORDS) and (app in named or named == {None}):
+                    for a in web:
+                        if not _clean_browser(a.get("browser")):
+                            a["browser"] = app
+                else:
+                    keep.append(app)
+            if not keep:
                 continue
+            args = {"apps": keep}
         tidy.append((name, args))
     return tidy
 
@@ -1372,6 +1459,7 @@ def dispatch(user_text, stream=False, images=None, on_status=None, on_delta=None
     on_status: callback for status-line text during slow steps.
     on_delta: see chat() — the window streams answers with it."""
     symbolic_math.CHAT_MODEL = models.main_model()   # its word → math translation
+    refresh_apps()                                   # picks up a new apps.json / manual_apps.json
 
     # 0. Images — attached in the window, or a path typed in the message
     found, rest = extract_image_paths(user_text)

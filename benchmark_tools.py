@@ -38,6 +38,8 @@ def _pick(candidates, fallback):
 
 APP = _pick(["spotify", "discord", "steam", "notepad", "calculator"], A.APP_NAMES[0] if A.APP_NAMES else "spotify")
 BROWSER = _pick(["chrome", "firefox", "edge", "brave"], None)
+APP2 = _pick([a for a in ["file explorer", "explorer", "notepad", "calculator", "discord", "steam"] if a != APP],
+             next((a for a in A.APP_NAMES if a != APP), "notepad"))
 
 # (message, the tool(s) that should be chosen ("chat" = answer in text),
 #  and optionally some arguments that must come out like this; None = left out)
@@ -48,8 +50,9 @@ CASES = [
     ("how do I open a terminal in VS Code?", {"chat"}),
     ("write a haiku about rain", {"chat"}),
     ("what is the integral of x squared?", {"chat"}),
-    (f"could you open {APP} for me", {"open_app"}),
-    (f"please close {APP}", {"close_app"}),
+    (f"could you open {APP} for me", {"open_app"}, {"apps": [APP]}),
+    (f"please close {APP}", {"close_app"}, {"apps": [APP]}),
+    (f"could you open {APP} and {APP2}", {"open_app"}, {"apps": [APP, APP2]}),
     (f"open {BROWSER or 'chrome'} and go to twitch.com", {"open_url"}, {"browser": BROWSER or "chrome"}),
     ("go to wikipedia.org", {"open_url"}, {"browser": None}),
     ("show me chicago on google maps", {"web_search"}, {"service": "maps", "browser": None}),
@@ -136,6 +139,9 @@ def run_tools(text):
         if "browser" in a:
             a["browser"] = A.browser_asked(a["browser"], text)
     merged = {k: v for _, a in parts for k, v in a.items()}
+    apps = [x for n, a in parts if n in ("open_app", "close_app") for x in A.app_list(a)]
+    if apps:                                       # two separate calls still count as both apps
+        merged["apps"] = apps
     return {n for n, _ in parts}, "; ".join(A._describe_call(n, a) for n, a in parts), took, merged
 
 
@@ -143,6 +149,10 @@ def _args_ok(got, want):
     """True if every expected argument matches (None = left out or null)."""
     for key, value in want.items():
         have = got.get(key)
+        if key == "apps":                          # router: "app", tools: "apps"
+            if sorted(A.app_list(got)) != sorted(v.lower() for v in value):
+                return False
+            continue
         if value is None:
             if A._clean_browser(have) if key == "browser" else have:
                 return False
