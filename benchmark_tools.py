@@ -73,7 +73,8 @@ CASES = [
     ("what's my battery level?", {"system_info"}),
     (f"open {APP} and remind me to stretch in 30 minutes", {"open_app", "add_reminder"}),
     (f"Open {APP} and remind me on 14th December at 3.30 pm that I have a barber's appointment "
-     f"on 15th December at 1.45 pm.", {"open_app", "add_reminder"}, {"when": "14th December at 3:30 pm"}),
+     f"on 15th December at 1.45 pm.", {"open_app", "add_reminder"},
+     {"when": "14th December at 3:30 pm", "text~": ["barber", "15", "45"]}),
     ("remind me to drink water in an hour and search youtube for stretching routines",
      {"add_reminder", "web_search"}, {"service": "youtube"}),
     (f"close {APP}, then show me my reminders", {"close_app", "list_reminders"}),
@@ -161,6 +162,11 @@ def run_tools(text):
 def _args_ok(got, want):
     """True if every expected argument matches (None = left out or null)."""
     for key, value in want.items():
+        if key.endswith("~"):                      # these words must all be in it
+            have = str(got.get(key[:-1]) or "").lower()
+            if not all(w.lower() in have for w in value):
+                return False
+            continue
         have = got.get(key)
         if key == "apps":                          # router: "app", tools: "apps"
             if sorted(A.app_list(got)) != sorted(v.lower() for v in value):

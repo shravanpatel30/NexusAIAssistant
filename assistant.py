@@ -1181,7 +1181,9 @@ TOOLS = [
           ["service", "query"]),
     _tool("add_reminder", "Set a one-off reminder. \"remind me to call mom tomorrow at 5pm\" -> "
                           "text \"call mom\", when \"tomorrow at 5pm\".",
-          {"text": {"type": "string", "description": "What to remind about, without the time."}, "when": _WHEN},
+          {"text": {"type": "string", "description": (
+              "What to remind about, without the reminder's own time, but keeping every other "
+              "detail, e.g. \"barber's appointment on 15th December at 1:45 pm\".")}, "when": _WHEN},
           ["text", "when"]),
     _tool("add_recurring", "Save a repeating event: a birthday or anniversary (yearly), or something "
                            "every day, week or month.",
