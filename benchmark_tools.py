@@ -72,6 +72,13 @@ CASES = [
     ("how much RAM am I using?", {"system_info"}),
     ("what's my battery level?", {"system_info"}),
     (f"open {APP} and remind me to stretch in 30 minutes", {"open_app", "add_reminder"}),
+    (f"Open {APP} and remind me on 14th December at 3.30 pm that I have a barber's appointment "
+     f"on 15th December at 1.45 pm.", {"open_app", "add_reminder"}, {"when": "14th December at 3:30 pm"}),
+    ("remind me to drink water in an hour and search youtube for stretching routines",
+     {"add_reminder", "web_search"}, {"service": "youtube"}),
+    (f"close {APP}, then show me my reminders", {"close_app", "list_reminders"}),
+    (f"open {BROWSER or 'chrome'} and go to github.com and remind me to review the PR at 6pm",
+     {"open_url", "add_reminder"}, {"browser": BROWSER or "chrome"}),
 ]
 
 
@@ -134,6 +141,12 @@ def run_tools(text):
     calls = calls or A.tool_calls_in_text(content)
     if not calls:
         return {"chat"}, "", took, {}
+    # Nexus's follow-up step, when the model stopped after part of a "do X and Y"
+    # message (tools are pretended to run, nothing is really done)
+    pretend = lambda cs, _t: [(n, a, A.Reply(f"(done: {n})")) for n, a in A._tidy_calls(cs)]
+    extra = A.follow_up_calls(text, pretend(calls, text), run=pretend) if calls else []
+    took = time.perf_counter() - t0
+    calls = calls + [{"function": {"name": n, "arguments": a}} for n, a, _ in extra]
     parts = A._tidy_calls(calls)                   # what Nexus would actually run
     for _, a in parts:
         if "browser" in a:
@@ -151,6 +164,11 @@ def _args_ok(got, want):
         have = got.get(key)
         if key == "apps":                          # router: "app", tools: "apps"
             if sorted(A.app_list(got)) != sorted(v.lower() for v in value):
+                return False
+            continue
+        if key == "when":                          # any wording of the same time is right
+            a, b = A.parse_when(str(have or "")), A.parse_when(value)
+            if not a or not b or abs((a - b).total_seconds()) > 90:
                 return False
             continue
         if value is None:
@@ -220,7 +238,7 @@ def main():
         say(f"{label:6}: {score[label]}/{n} right (tool and key arguments);  questions start answering in "
             f"{statistics.median(times[(label, 'chat')]) * 1000:.0f}ms, actions decided in "
             f"{statistics.median(times[(label, 'action')]) * 1000:.0f}ms (medians)")
-    say("(The router can only do one action per message, so the last message can't be right for it.)")
+    say("(The router can only do one action per message, so the messages with two can't be right for it.)")
 
     A.BASE_DIR.joinpath("logs").mkdir(exist_ok=True)
     path = A.BASE_DIR / "logs" / f"benchmark_{datetime.now():%Y%m%d_%H%M}.txt"

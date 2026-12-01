@@ -1281,6 +1281,10 @@ def _call_parts(call):
     return fn.get("name", ""), (args if isinstance(args, dict) else {})
 
 
+def _call_key(name, args):
+    return name, json.dumps(args, sort_keys=True)
+
+
 def _describe_call(name, args):
     inside = ", ".join(f"{k}={v!r}" for k, v in args.items())
     return f"{name}({inside})"
@@ -1336,6 +1340,74 @@ def run_tool_calls(calls, user_text):
                 reply = Reply(f"{name} failed: {e}", speak="Sorry, that didn't work.")
         results.append((name, args, reply))
     return results
+
+
+# What kinds of action a message asks for, by its words, and which tools do each.
+# Used only to notice that the model stopped after part of "do X and Y".
+_ACTION_WORDS = {
+    "app": r"\b(?:open|launch|start|close|quit|go to)\b",
+    "reminder": r"\b(?:remind|reminders?|birthday|anniversary)\b",
+    "search": r"\b(?:search|google|look up|youtube|maps)\b",
+    "latex": r"\blatex\b",
+    "pdf": r"\bpdf\b",
+}
+_TOOL_KIND = {"open_app": "app", "close_app": "app", "open_url": "app", "web_search": "search",
+              "add_reminder": "reminder", "add_recurring": "reminder", "list_reminders": "reminder",
+              "cancel_reminder": "reminder", "to_latex": "latex", "attach_pdf": "pdf", "detach_pdf": "pdf"}
+_JOINED = re.compile(r"\band\b|\bthen\b|\balso\b|[,;]", re.IGNORECASE)
+
+
+def actions_not_done(user_text, names):
+    """Kinds of action the message seems to ask for that no tool call has done,
+    e.g. {"reminder"} for "open spotify and remind me..." after only open_app.
+    Only for messages that join requests ("and", "then", a comma), so
+    "remind me to open the oven" doesn't count as two."""
+    if not _JOINED.search(user_text):
+        return set()
+    asked = {kind for kind, rx in _ACTION_WORDS.items() if re.search(rx, user_text, re.IGNORECASE)}
+    return asked - {_TOOL_KIND.get(n) for n in names}
+
+
+_CONTINUE = ("\n\n(Check the user's message: if it asked for anything else that no tool call "
+             "has done yet, call that tool now. Otherwise reply with just: done)")
+
+
+def follow_up_calls(user_text, results, on_status=None, rounds=2, run=None):
+    """Small models often stop after the first tool call in "do X and Y". If the
+    message asked for a kind of action nothing has done yet, show the model what
+    was done and let it call the rest. Costs one extra call (about half a
+    second), and only for such messages. Returns the extra [(name, args, Reply)].
+    run: what runs the new calls (benchmark_tools.py passes one that doesn't)."""
+    run = run or run_tool_calls
+    extra = []
+    for _ in range(rounds):
+        done = results + extra
+        missing = actions_not_done(user_text, [n for n, _, _ in done])
+        if not missing:
+            break
+        payload = tool_payload(user_text, stream=False)
+        payload["messages"].append({"role": "assistant", "content": "", "tool_calls": [
+            {"type": "function", "function": {"name": n, "arguments": a}} for n, a, _ in done]})
+        for i, (name, _args, reply) in enumerate(done):
+            note = _CONTINUE if i == len(done) - 1 else ""
+            payload["messages"].append({"role": "tool", "tool_name": name, "content": reply.text + note})
+        t0 = time.perf_counter()
+        try:
+            data = requests.post(OLLAMA_URL, json=payload, timeout=120).json()
+        except Exception as e:
+            print(f"(follow-up call failed: {e})", flush=True)
+            break
+        msg = data.get("message", {})
+        calls = msg.get("tool_calls") or tool_calls_in_text(msg.get("content", ""))
+        seen = {_call_key(n, a) for n, a, _ in done}
+        calls = [c for c in calls if _call_key(*_call_parts(c)) not in seen]   # nothing twice
+        print(f"[TOOLS] follow-up for {', '.join(sorted(missing))}: "
+              + (", ".join(_describe_call(*_call_parts(c)) for c in calls) or "nothing more")
+              + f" in {(time.perf_counter() - t0) * 1000:.0f}ms ({_timing_breakdown(data)})", flush=True)
+        if not calls:
+            break
+        extra += run(calls, user_text)
+    return extra
 
 
 def _combine(results, preface=""):
@@ -1431,6 +1503,7 @@ def ask_with_tools(user_text, stream=False, on_delta=None, on_status=None):
               f"{', '.join(_describe_call(*_call_parts(c)) for c in calls)} in {elapsed * 1000:.0f}ms "
               f"({_timing_breakdown(final)})", flush=True)
         results = run_tool_calls(calls, user_text)
+        results += follow_up_calls(user_text, results, on_status)
         _remember_tool_turn(user_text, content if shown["any"] else "", results)
         reply = _combine(results, preface=content if shown["any"] else "")
         if stream and shown["any"]:            # the text part is in the terminal already
