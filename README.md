@@ -42,8 +42,7 @@ These must be installed before setting up Nexus:
 
 ### Models used
 
-- `qwen3:8b` — the main language model (routing + chat + PDF Q&A + LaTeX)
-- `qwen3-vl:8b-instruct` — the vision model, used only when you attach an image
+- `qwen3.5:9b` — the language model for everything: chat, commands (tool calling), PDF Q&A, LaTeX, and attached images (it can see)
 - `nomic-embed-text` — embedding model for PDF semantic search
 
 All run locally through Ollama. Pull them during setup. You can switch models any time from the dropdowns in the chat window.
@@ -78,10 +77,10 @@ Then edit `voice.py` and change `WHISPER_DEVICE = "cpu"` to `WHISPER_DEVICE = "c
 ### 3. Pull the language model
 
 ```bash
-ollama pull qwen3:8b
+ollama pull qwen3.5:9b
 ```
 
-This downloads ~5 GB. The model is the brain of the assistant — it handles command interpretation and chat.
+This downloads ~6.6 GB. The model is the brain of the assistant — it handles commands, chat and attached images. It fits on an 8 GB GPU; while it answers, `ollama ps` should show "100% GPU" (anything else means part of it is running on the CPU, usually because another program is using the GPU, and it will be slow).
 
 #### Pull the embedding model (for PDF reading)
 
@@ -93,13 +92,7 @@ ollama pull nomic-embed-text
 
 This is small (~270 MB) and runs locally. Without it, PDF question-answering won't work.
 
-#### Pull the vision model (for images)
-
-```bash
-ollama pull qwen3-vl:8b-instruct
-```
-
-About 6 GB. Use the **instruct** tag: the plain `qwen3-vl:8b` is a thinking model that often runs out of room before it finishes answering. Without a vision model everything else still works; Nexus just tells you it can't read images.
+No separate vision model is needed: `qwen3.5:9b` reads images itself. (If you pick a main model that can't see, the **Images** dropdown chooses one that can, such as `qwen3-vl:8b-instruct`.)
 
 ### 4. Download a Piper voice
 
@@ -273,8 +266,9 @@ These work in any mode and don't go through the LLM:
 Click **Think** next to the Send button (or say/type `think on`) and Nexus reasons step by step before answering. It's much better at logic puzzles, multi-step math word problems, probability and "why" questions — but slower: expect roughly 10–45 seconds per reply instead of a few seconds. The status line says "Nexus is reasoning…" while it works.
 
 - **Sticky:** it stays on until you click the button again (or say `think off`). It resets to off when Nexus restarts.
-- **Only for chat and PDF questions** (and image questions, if the image model supports thinking — `qwen3-vl:8b-instruct` doesn't). Reminders, app launching, web search, system info, calculus, LaTeX conversion and the command router always run without thinking, so they stay fast. (While it's on, messages go through the router instead of tool calling, so commands don't reason first — see *How a message flows*.)
-- **Greyed out?** The model picked in the **Model** dropdown doesn't support thinking. `qwen3:8b` does.
+- **Only for chat, PDF and image questions.** Reminders, app launching, web search, system info, calculus, LaTeX conversion and the command router always run without thinking, so they stay fast. (While it's on, messages go through the router instead of tool calling, so commands don't reason first — see *How a message flows*.)
+- **Greyed out?** The model picked in the **Model** dropdown doesn't support thinking. `qwen3.5:9b` does.
+- **Worth turning on for problems to solve,** including ones in an image. Without it, `qwen3.5:9b` tends to reason in the answer itself ("Wait — actually..."); with it, the working goes into **Show reasoning** and the answer stays short.
 - **See how it got there:** each answer has a collapsed **Show reasoning** section above it. Click to expand. The reasoning is saved with the chat history but never fed back to the model.
 
 ### Reminders
@@ -345,11 +339,11 @@ Good uses:
 - "Turn this table into markdown"
 - "What's the peak value in this plot?"
 
-The image and your question go straight to the model in the **Images** dropdown (`qwen3-vl:8b-instruct` by default). If the model in the **Model** dropdown can see images itself (marked 👁), it's used instead. Follow-ups work on the text of the answer — "now simplify that" or "write it in Python" — without re-attaching the image.
+The image and your question go to the main model when it can see images (marked 👁), as `qwen3.5:9b` does; otherwise to the model in the **Images** dropdown. Follow-ups work on the text of the answer — "now simplify that" or "write it in Python" — without re-attaching the image.
 
-8B vision models are very good at transcribing text and equations but unreliable at reasoning about diagrams: a hand-drawn circuit, for example, is often read with the wrong connections. Use them to type things out, and do the reasoning yourself (or with the main model on the transcribed text). Bigger vision models handle diagrams much better if you upgrade your GPU — pull one and pick it from the dropdown.
+Small models are very good at transcribing text and equations but unreliable at reading details off diagrams: on a hand-drawn circuit they can get the connections or the direction of an arrow wrong, and the answer is then wrong however good the reasoning. For questions that hinge on such a detail, say it in your message ("the arrow under the ammeter points right"). Bigger models handle diagrams much better if you upgrade your GPU — pull one and pick it from the dropdown.
 
-The vision model and `qwen3:8b` don't fit in 8 GB of VRAM together, so the vision model unloads as soon as it's done. Each image takes a few extra seconds while it loads (the status line says "Nexus is looking…").
+With `qwen3.5:9b` doing both text and images, nothing has to be swapped in or out of the GPU for an image. (If the **Images** dropdown's separate model is used instead, it unloads as soon as it's done, because two 8B models don't fit in 8 GB together, and each image takes a few extra seconds while it loads.)
 
 **Note:** like PDF answers, image answers are a research aid. Double-check numbers read off plots — small vision models estimate them, and can be off by a gridline.
 
@@ -427,8 +421,8 @@ The conversation area is a small local web page (`web/chat.html`) shown inside t
 
 The two dropdowns at the top of the chat window list every model you've pulled with Ollama (the list refreshes each time you open it, so a model you just pulled shows up right away):
 
-- **Model** — the main model. It routes your commands and answers chat, PDF and LaTeX questions.
-- **Images** — the model that reads attached images. Only models that can see images (marked 👁) are accepted here.
+- **Model** — the main model. It handles your commands and answers chat, PDF and LaTeX questions, and images too if it can see them (marked 👁), as `qwen3.5:9b` does.
+- **Images** — used for attached images only when the main model can't see. Only models marked 👁 are accepted here.
 
 Your choice is saved in `settings.json` and kept across restarts. To try a new model, run `ollama pull <model>` and pick it from the dropdown — no code changes needed.
 
@@ -578,8 +572,8 @@ Every message — typed in the window, typed in the terminal, or spoken — goes
 The older **router** (one call to pick an intent, then a second call to answer questions) is still used when thinking mode is on, when a PDF is attached, when the main model can't use tools, or when `settings.json` has `"tool_calling": false`. The log says which path each message took:
 
 ```
-[TOOLS] qwen3:8b chose open_url(url='twitch.com', browser='chrome') in 650ms (read 2400 tokens 0.4s, wrote 25 tokens 0.2s)
-[TOOLS] qwen3:8b answered directly: first words after 300ms, done in 4.1s (...)
+[TOOLS] qwen3.5:9b chose open_url(url='twitch.com', browser='chrome') in 650ms (read 2400 tokens 0.4s, wrote 25 tokens 0.2s)
+[TOOLS] qwen3.5:9b answered directly: first words after 300ms, done in 4.1s (...)
 [ROUTER] using the router: thinking mode is on
 ```
 
@@ -593,10 +587,12 @@ To add a feature, write a handler function, add one line to `INTENT_HANDLERS`, a
 
 ### Change the language model
 
-Pick it from the **Model** dropdown in the chat window (see *Choosing models*). The defaults are `qwen3:8b` and, for images, `qwen3-vl:8b-instruct`. You can use a smaller model on weaker hardware:
+Pick it from the **Model** dropdown in the chat window (see *Choosing models*). The default is `qwen3.5:9b`, for images too. You can use a smaller model on weaker hardware:
 
-- `qwen2.5:7b` — slightly older, smaller, still good
-- `llama3.2:3b` — much smaller (~2 GB), runs fine on CPU, less capable at chat (no thinking mode)
+- `qwen3.5:4b` — about half the size, can see images too, less reliable with several actions in one message
+- `llama3.2:3b` — much smaller (~2 GB), runs fine on CPU, less capable at chat (no thinking mode, no images)
+
+`python benchmark_tools.py --model <model>` shows how well another model picks the right actions before you switch to it.
 
 Run `ollama pull <model>` first to download it. The choice is stored in `settings.json`; delete that file to go back to the defaults.
 
@@ -729,7 +725,7 @@ Reasoning takes up room in the model's context window. If answers stop mid-way w
 
 ### "... can't see images — pick a model marked 👁"
 
-You picked a text-only model in the **Images** dropdown. Choose one marked 👁, or pull one: `ollama pull qwen3-vl:8b-instruct`. If no models show 👁 at all, Ollama may not be running.
+Neither the **Model** nor the **Images** dropdown has a model that can see. Pick one marked 👁 (such as `qwen3.5:9b`), or pull one: `ollama pull qwen3.5:9b`. If no models show 👁 at all, Ollama may not be running.
 
 ### An answer about an image is wrong
 
@@ -744,11 +740,11 @@ Images take about 1,000 tokens of the model's context window. Raise `OLLAMA_CONT
 Every command that isn't instant (arithmetic, calculus, and "open/close <app>" for installed apps are) goes to the model, which picks a tool (or, in router mode, an intent). The log shows where its time went, for example:
 
 ```
-[TOOLS] qwen3:8b chose open_url(url='twitch.com', browser='chrome') in 4200ms (load 3.1s, read 1850 tokens 0.9s, wrote 25 tokens 0.2s)
+[TOOLS] qwen3.5:9b chose open_url(url='twitch.com', browser='chrome') in 4200ms (load 3.1s, read 1850 tokens 0.9s, wrote 25 tokens 0.2s)
 ```
 
 - **`load` of several seconds:** the model wasn't in the GPU yet, so Ollama loaded it. Nexus never loads it ahead of time, so the GPU stays free for other things until you ask something. How long Ollama keeps it loaded after a request is Ollama's own setting: the `OLLAMA_KEEP_ALIVE` environment variable (default 5 minutes; for example `30m`).
-- **The first request after starting the PC can take a minute or more**, because the model is read from disk into the GPU while Windows is still busy starting up. The status line says "Loading qwen3:8b into the GPU" while that happens, and Nexus waits for it (up to 5 minutes) instead of giving up. Requests after that are quick. If it's always slow, check that Ollama's models are on an SSD (they're in `C:\Users\<you>\.ollama\models` unless `OLLAMA_MODELS` says otherwise).
+- **The first request after starting the PC can take a minute or more**, because the model is read from disk into the GPU while Windows is still busy starting up. The status line says "Loading qwen3.5:9b into the GPU" while that happens, and Nexus waits for it (up to 5 minutes) instead of giving up. Requests after that are quick. If it's always slow, check that Ollama's models are on an SSD (they're in `C:\Users\<you>\.ollama\models` unless `OLLAMA_MODELS` says otherwise).
 - **`read` of about a second:** the instructions and tool list plus your list of installed apps (and, with tool calling, the recent conversation). Ollama reuses this work when the start of the prompt is the same as last time, so it's usually much less after the first message. Fewer apps in `apps.json` means a shorter prompt.
 - **`wrote`:** usually a fraction of a second.
 

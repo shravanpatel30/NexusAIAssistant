@@ -233,7 +233,7 @@ class Throbber:
         self.timer.start(400)
 
     def set_base(self, text):
-        """Change the busy text mid-task, e.g. "Nexus is looking (qwen3-vl)";
+        """Change the busy text mid-task, e.g. "Nexus is looking (qwen3.5:9b)";
         "" puts the usual "Nexus is thinking" back."""
         self.base = text or self.busy_text()
         if self.running:

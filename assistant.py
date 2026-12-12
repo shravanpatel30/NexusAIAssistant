@@ -680,8 +680,8 @@ def answer_about_images(question, image_paths, stream=False, on_status=None, on_
     model = image_model()
     if not models.can_see(model):
         return Reply(f"The image model '{model}' can't see images (or isn't installed). "
-                     f"Pick one marked 👁 in the Images dropdown, e.g. after "
-                     f"'ollama pull qwen3-vl:8b-instruct'.")
+                     f"Pick a model marked 👁 in the Model or Images dropdown, e.g. after "
+                     f"'ollama pull qwen3.5:9b'.")
     if on_status:
         on_status(f"{APP_NAME} is looking ({model})")
     question = question.strip() or DEFAULT_IMAGE_QUESTION

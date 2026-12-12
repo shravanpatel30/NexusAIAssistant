@@ -11,7 +11,7 @@ _TRANSFORMS = standard_transformations + (implicit_multiplication_application,)
 # These get set by assistant.py so this module can call the LLM for the
 # natural-language fallback. Kept simple to avoid circular imports.
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-CHAT_MODEL = "qwen3:8b"
+CHAT_MODEL = "qwen3.5:9b"
 
 
 # Multi-letter names that are real math, not English words
