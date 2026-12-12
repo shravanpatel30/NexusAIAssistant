@@ -40,7 +40,7 @@ VERIFIER_MODEL = WAKE_DIR / f"{_SLUG}_verifier.pkl"             # optional: tune
 PLACEHOLDER_MODEL = "hey_jarvis"                                # used until WAKE_MODEL exists
 
 # ---- Tuning (`python wakeword_tools.py test` shows live scores to tune these) ----
-THRESHOLD = 0.5          # wake-word score needed (0-1). Higher = fewer false wake-ups
+THRESHOLD = 0.3          # wake-word score needed (0-1). Higher = fewer false wake-ups
 PATIENCE = 2             # ...for this many 80 ms frames in a row
 VAD_THRESHOLD = 0.5      # voice-activity score needed for a wake-up to count (0 = off)
 VERIFIER_THRESHOLD = 0.3 # base score at which the voice verifier is consulted

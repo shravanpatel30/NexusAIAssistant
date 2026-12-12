@@ -2,6 +2,8 @@
 
     python benchmark_tools.py              each message once
     python benchmark_tools.py --repeat 3   each message 3 times (times are averaged)
+    python benchmark_tools.py --model qwen3.5:9b   try another installed model
+                                           (Nexus's own setting isn't changed)
 
 Nothing is opened, set or cancelled: this only asks the model what it WOULD
 do and times how long it takes to decide (or to start answering).
@@ -187,6 +189,8 @@ def _args_ok(got, want):
 
 def main():
     repeat = int(sys.argv[sys.argv.index("--repeat") + 1]) if "--repeat" in sys.argv else 1
+    if "--model" in sys.argv:                      # just for this run, not saved
+        models._load()["main_model"] = sys.argv[sys.argv.index("--model") + 1]
     model = models.main_model()
     out = []
 
