@@ -21,8 +21,8 @@ OLLAMA = "http://127.0.0.1:11434"   # 127.0.0.1, not localhost: on Windows, loca
 SETTINGS_FILE = Path(__file__).parent / "settings.json"
 
 DEFAULTS = {
-    "main_model": "qwen3:8b",
-    "vision_model": "qwen3-vl:8b-instruct",
+    "main_model": "qwen3.5:9b",
+    "vision_model": "qwen3.5:9b",
     "wake_word": True,          # listen for the wake word (say "wake word off" to stop)
     "tool_calling": True,       # one model call answers or uses tools; false = the older router
 }
